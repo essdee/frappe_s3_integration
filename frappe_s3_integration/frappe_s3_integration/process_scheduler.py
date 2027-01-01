@@ -13,6 +13,9 @@ from frappe_s3_integration.s3_core import (
 )
 
 
+ATTACH_FIELDTYPES = ("Attach", "Attach Image")
+
+
 def _hash_local_file(path):
 	"""Chunked md5 of a local file — matches Frappe's content_hash and the S3 upload hash."""
 	h = hashlib.md5()
@@ -123,35 +126,55 @@ def _repoint_attached(file):
 	Singles-aware: a Single doctype (e.g. Website Settings) stores values in tabSingles, so
 	repoint via set_single_value rather than the deprecated single-through-set_value route.
 	Best-effort + isolated commit — must never raise and roll back the durable S3 pointer (N2)."""
-	if not (file.attached_to_doctype and file.attached_to_field):
+	if not file.attached_to_doctype:
 		return
+	try:
+		fields = [file.attached_to_field] if file.attached_to_field else _attach_fields(file.attached_to_doctype)
+	except Exception:
+		frappe.log_error(frappe.get_traceback(), f"S3 attached-doc repoint failed for {file.name}")
+		return
+	for field in fields:
+		_repoint_field(file, field)
+
+
+def _attach_fields(doctype):
+	"""Attach fields of a doctype and its child tables. A File that code creates (a generated
+	PDF, a report) often carries no attached_to_field; its url is then looked for in all of them."""
+	meta = frappe.get_meta(doctype)
+	metas = [meta, *(frappe.get_meta(df.options) for df in meta.get_table_fields())]
+	return list(dict.fromkeys(
+		df.fieldname for m in metas for df in m.fields
+		if df.fieldtype in ATTACH_FIELDTYPES and not df.get("is_virtual")
+	))
+
+
+def _repoint_field(file, field):
+	"""Repoint one field of the attached doc, only while it still holds this file's own local url."""
 	try:
 		meta = frappe.get_meta(file.attached_to_doctype)
 		proxy = get_proxy_url(file.name, file.file_name)
-		if not meta.has_field(file.attached_to_field):
+		if not meta.has_field(field):
 			# Not a parent field — may be a CHILD-table Attach field (e.g. Essdee Bulk Payment
 			# .advance_image lives on child 'Essdee Bulk Payment Entry'). file.file_url is still
 			# this file's local url here, so it's the identity to match child rows against.
 			if child_attach_repoint(file.attached_to_doctype, file.attached_to_name,
-			                        file.attached_to_field, file.file_url, proxy):
+			                        field, file.file_url, proxy):
 				frappe.db.commit()
 			return
 		single = meta.issingle
 		if single:
-			current = frappe.db.get_single_value(file.attached_to_doctype, file.attached_to_field)
+			current = frappe.db.get_single_value(file.attached_to_doctype, field)
 		elif file.attached_to_name and frappe.db.exists(file.attached_to_doctype, file.attached_to_name):
-			current = frappe.db.get_value(file.attached_to_doctype, file.attached_to_name,
-			                              file.attached_to_field)
+			current = frappe.db.get_value(file.attached_to_doctype, file.attached_to_name, field)
 		else:
 			return
 		if current != file.file_url:
 			return  # field moved on (external / cleared / newer file) — never clobber it
 		if single:
-			frappe.db.set_single_value(file.attached_to_doctype, file.attached_to_field,
-			                           proxy, update_modified=False)
+			frappe.db.set_single_value(file.attached_to_doctype, field, proxy, update_modified=False)
 		else:
-			frappe.db.set_value(file.attached_to_doctype, file.attached_to_name,
-			                    file.attached_to_field, proxy, update_modified=False)
+			frappe.db.set_value(file.attached_to_doctype, file.attached_to_name, field, proxy,
+			                    update_modified=False)
 		frappe.db.commit()
 	except Exception:
 		frappe.log_error(frappe.get_traceback(), f"S3 attached-doc repoint failed for {file.name}")

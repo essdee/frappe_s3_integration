@@ -251,6 +251,33 @@ class TestInvariant2Repoint(FrappeTestCase):
 		                            "/private/files/x.jpg", "PROXY")
 		db.commit.assert_called_once()   # committed since a child row was repointed
 
+	def _repoint_without_field(self, values, url="/private/files/x.pdf"):
+		"""A generated file: attached to a doc, but without attached_to_field."""
+		f = _file(attached_to_doctype="Courier Dispatch", attached_to_name="CD-1", file_url=url)
+		field = lambda name, fieldtype="Attach", **extra: frappe._dict(fieldname=name, fieldtype=fieldtype, **extra)
+		child = MagicMock(fields=[field("page_image", "Attach Image")])
+		parent = MagicMock(issingle=False, fields=[field("title", "Data"), field("bundle"), field("other")])
+		parent.get_table_fields.return_value = [frappe._dict(options="Courier Row")]
+		parent.has_field.side_effect = lambda name: name in values
+		with patch(f"{PKG}.frappe.get_meta", side_effect=lambda dt: child if dt == "Courier Row" else parent), \
+		     patch(f"{PKG}.get_proxy_url", return_value="PROXY"), \
+		     patch(f"{PKG}.child_attach_repoint", return_value=0) as car, \
+		     patch(f"{PKG}.frappe.db", new=MagicMock()) as db, \
+		     patch(f"{PKG}.frappe.log_error") as log:
+			db.get_value.side_effect = lambda dt, name, field: values[field]
+			ps._repoint_attached(f)
+		log.assert_not_called()
+		return db, car
+
+	def test_generated_file_without_field_is_found_by_its_url(self):
+		db, car = self._repoint_without_field({"bundle": "/private/files/x.pdf", "other": "/private/files/y.pdf"})
+		db.set_value.assert_called_once_with("Courier Dispatch", "CD-1", "bundle", "PROXY", update_modified=False)
+		car.assert_called_once_with("Courier Dispatch", "CD-1", "page_image", "/private/files/x.pdf", "PROXY")
+
+	def test_generated_file_that_no_field_holds_changes_nothing(self):
+		db, _car = self._repoint_without_field({"bundle": None, "other": "https://cdn.example.com/x.pdf"})
+		db.set_value.assert_not_called()
+
 	def test_single_skips_when_logo_replaced(self):
 		# app_logo was replaced by a newer logo file -> the older File must not restore the old one.
 		f = _file(attached_to_doctype="Website Settings", attached_to_name="Website Settings",
