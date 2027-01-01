@@ -117,9 +117,19 @@ class S3Connection:
 		self.connection = s3.client(
 			service_name='s3',
 			aws_access_key_id=self.s3_settings.get('aws_key'),
-			aws_secret_access_key=self.s3_settings.get_password('aws_secret'),
+			aws_secret_access_key=self._get_aws_secret(),
 			region_name=self.s3_settings.get('region'),
 		)
+
+	def _get_aws_secret(self):
+		"""Read the secret, also while a print renders: Frappe blocks every password query then,
+		and a print that embeds a file can be the first S3 use of a process."""
+		rendering = frappe.flags.in_render_safe_exec
+		frappe.flags.in_render_safe_exec = 0
+		try:
+			return self.s3_settings.get_password("aws_secret")
+		finally:
+			frappe.flags.in_render_safe_exec = rendering
 
 	def setup_s3_settings(self):
 		self.s3_settings = frappe.get_single("AWS S3 Settings")
